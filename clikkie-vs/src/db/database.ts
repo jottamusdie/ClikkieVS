@@ -26,8 +26,25 @@ export const database = new ClikkieDatabase()
 export const trackRepository = {
   getAll: () => database.tracks.orderBy('name').toArray(),
   getById: (id: string) => database.tracks.get(id),
-  put: (track: Track) => database.tracks.put(track),
-  delete: (id: string) => database.tracks.delete(id),
+  put: (track: Track) =>
+    database.transaction('rw', database.tracks, database.sections, async () => {
+      const previousTrack = await database.tracks.get(track.id)
+      const newSectionIds = new Set(track.sections.map((section) => section.id))
+      const removedSectionIds = previousTrack?.sections
+        .map((section) => section.id)
+        .filter((id) => !newSectionIds.has(id)) ?? []
+      await database.tracks.put(track)
+      if (removedSectionIds.length > 0) await database.sections.bulkDelete(removedSectionIds)
+      if (track.sections.length > 0) await database.sections.bulkPut(track.sections)
+    }),
+  delete: (id: string) =>
+    database.transaction('rw', database.tracks, database.sections, async () => {
+      const track = await database.tracks.get(id)
+      if (track?.sections.length) {
+        await database.sections.bulkDelete(track.sections.map((section) => section.id))
+      }
+      await database.tracks.delete(id)
+    }),
 }
 
 export const sectionRepository = {

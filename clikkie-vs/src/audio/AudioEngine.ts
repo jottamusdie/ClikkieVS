@@ -1,4 +1,4 @@
-import type { AudioRoutingMode, TempoMapItem, Track } from '../types/band'
+import type { AudioRoutingMode, Setlist, SetlistItem, TempoMapItem, Track } from '../types/band'
 
 interface SchedulerState {
   nextBeatTime: number
@@ -6,6 +6,18 @@ interface SchedulerState {
   barIndex: number
   bpm: number
   beatsPerBar: number
+}
+
+interface QueuedTrack {
+  track: Track
+  item: SetlistItem
+}
+
+export interface AudioEngineState {
+  isPlaying: boolean
+  activeTrack: Track | null
+  pendingTrack: Track | null
+  error: string | null
 }
 
 export class AudioEngine {
@@ -19,7 +31,8 @@ export class AudioEngine {
 
   private vsSource: AudioBufferSourceNode | null = null
   private cueSources = new Set<AudioBufferSourceNode>()
-  private bufferCache = new Map<string, AudioBuffer>()
+  private clickSources = new Set<OscillatorNode>()
+  private bufferCache = new Map<string, { updatedAt: number; buffer: AudioBuffer }>()
 
   private routingMode: AudioRoutingMode = 'REHEARSAL_MIX'
   private schedulerFrame = 0
@@ -28,6 +41,32 @@ export class AudioEngine {
   private activeTrack: Track | null = null
   private playbackStartTime = 0
   private scheduledSectionCues = new Set<string>()
+  private queue: QueuedTrack[] = []
+  private queueIndex = -1
+  private pendingQueueIndex: number | null = null
+  private lastError: string | null = null
+  private playbackGeneration = 0
+  private listeners = new Set<(state: AudioEngineState) => void>()
+
+  subscribe(listener: (state: AudioEngineState) => void): () => void {
+    this.listeners.add(listener)
+    listener(this.getState())
+    return () => this.listeners.delete(listener)
+  }
+
+  private notifyState(): void {
+    const state = this.getState()
+    this.listeners.forEach((listener) => listener(state))
+  }
+
+  getState(): AudioEngineState {
+    return {
+      isPlaying: this.isPlaying,
+      activeTrack: this.activeTrack,
+      pendingTrack: this.getPendingTrack(),
+      error: this.lastError,
+    }
+  }
 
   async ensureContext(): Promise<AudioContext> {
     if (!this.context) {
@@ -96,17 +135,176 @@ export class AudioEngine {
 
   async decodeTrack(track: Track): Promise<AudioBuffer> {
     const cached = this.bufferCache.get(track.id)
-    if (cached) return cached
+    if (cached?.updatedAt === track.updatedAt) return cached.buffer
 
     const context = await this.ensureContext()
     const bytes = await track.audioBlob.arrayBuffer()
     const buffer = await context.decodeAudioData(bytes)
-    this.bufferCache.set(track.id, buffer)
+    this.bufferCache.set(track.id, { updatedAt: track.updatedAt, buffer })
     return buffer
+  }
+
+  invalidateTrackBuffer(trackId: string): void {
+    this.bufferCache.delete(trackId)
   }
 
   async prefetchNext(track: Track | null): Promise<void> {
     if (track) await this.decodeTrack(track)
+  }
+
+  async playSetlist(setlist: Setlist, tracks: Track[]): Promise<void> {
+    await this.ensureContext()
+    await this.stop()
+    const tracksById = new Map(tracks.map((track) => [track.id, track]))
+    this.queue = [...setlist.items]
+      .sort((a, b) => a.order - b.order)
+      .flatMap((item) => {
+        const track = tracksById.get(item.trackId)
+        return track ? [{ track, item }] : []
+      })
+    this.queueIndex = -1
+    this.pendingQueueIndex = null
+
+    if (this.queue.length === 0) {
+      throw new Error('A setlist não contém músicas disponíveis no repertório.')
+    }
+
+    await this.startQueuedTrack(0, this.context?.currentTime ?? 0, this.queue[0]?.item.includeCountIn ? 1 : 0)
+  }
+
+  async startNextQueuedTrack(): Promise<boolean> {
+    const nextIndex = this.pendingQueueIndex
+    if (nextIndex === null || nextIndex >= this.queue.length) return false
+    const next = this.queue[nextIndex]
+    if (!next) return false
+    await this.startQueuedTrack(
+      nextIndex,
+      (this.context?.currentTime ?? 0) + 0.08,
+      next.item.includeCountIn ? 1 : 0,
+    )
+    return true
+  }
+
+  getPendingTrack(): Track | null {
+    return this.pendingQueueIndex === null ? null : this.queue[this.pendingQueueIndex]?.track ?? null
+  }
+
+  getLastError(): string | null {
+    return this.lastError
+  }
+
+  private async startQueuedTrack(
+    index: number,
+    requestedStartTime: number,
+    countInBars: number,
+  ): Promise<void> {
+    const entry = this.queue[index]
+    if (!entry || !this.context || !this.vsGain) return
+
+    const generation = this.playbackGeneration
+    this.queueIndex = index
+    this.pendingQueueIndex = null
+    this.activeTrack = entry.track
+    this.scheduledSectionCues.clear()
+    const buffer = await this.decodeTrack(entry.track)
+    if (generation !== this.playbackGeneration || !this.context || !this.vsGain) return
+
+    const tempo = this.getTempoAtBar(entry.track, 1)
+    const bpm = tempo?.bpm ?? entry.track.bpm
+    const beatsPerBar = tempo?.beatsPerBar ?? entry.track.beatsPerBar
+    const countInDuration = countInBars * beatsPerBar * (60 / bpm)
+    const startTime = Math.max(requestedStartTime, this.context.currentTime + 0.02)
+    const audioStartTime = startTime + countInDuration
+    this.vsSource = this.context.createBufferSource()
+    this.vsSource.buffer = buffer
+    const source = this.vsSource
+    source.connect(this.vsGain)
+    source.onended = () => {
+      if (this.vsSource !== source) return
+      this.vsSource = null
+      void this.handleQueuedTrackEnded().catch((error: unknown) => {
+        this.lastError = error instanceof Error ? error.message : 'Falha ao avançar a setlist.'
+        this.isPlaying = false
+        this.activeTrack = null
+        this.notifyState()
+      })
+    }
+    source.start(audioStartTime)
+    this.playbackStartTime = audioStartTime
+    this.schedulerState = {
+      nextBeatTime: audioStartTime,
+      beatIndex: 0,
+      barIndex: 0,
+      bpm,
+      beatsPerBar,
+    }
+    this.isPlaying = true
+    if (countInBars > 0) this.scheduleCountIn(startTime, countInBars, bpm, beatsPerBar)
+    if (this.schedulerFrame === 0) {
+      this.schedulerFrame = requestAnimationFrame(() => this.schedulerTick())
+    }
+    this.notifyState()
+
+    const next = this.queue[index + 1]
+    if (next) {
+      void this.prefetchNext(next.track).catch((error: unknown) => {
+        this.lastError = error instanceof Error ? error.message : 'Falha ao pré-carregar a próxima faixa.'
+        this.notifyState()
+      })
+    }
+  }
+
+  private async handleQueuedTrackEnded(): Promise<void> {
+    if (!this.context || this.queueIndex < 0) {
+      this.isPlaying = false
+      this.activeTrack = null
+      this.notifyState()
+      return
+    }
+
+    const current = this.queue[this.queueIndex]
+    const nextIndex = this.queueIndex + 1
+    const next = this.queue[nextIndex]
+    if (!current || !next) {
+      this.isPlaying = false
+      this.activeTrack = null
+      this.schedulerState = null
+      this.notifyState()
+      return
+    }
+
+    if (current.item.transition === 'HOLD') {
+      this.isPlaying = false
+      this.activeTrack = null
+      this.pendingQueueIndex = nextIndex
+      this.notifyState()
+      return
+    }
+
+    if (current.item.transition === 'TIMER') {
+      const pauseSeconds = Math.max(0, current.item.pauseDurationSec ?? current.item.timerSeconds ?? 0)
+      const nextTempo = this.getTempoAtBar(next.track, 1)
+      const bpm = nextTempo?.bpm ?? next.track.bpm
+      const beatsPerBar = nextTempo?.beatsPerBar ?? next.track.beatsPerBar
+      const availableBeats = Math.min(4, Math.floor((pauseSeconds * bpm) / 60))
+      const startTime = this.context.currentTime + pauseSeconds
+      const countInStart = startTime - availableBeats * (60 / bpm)
+      for (let beat = 0; beat < availableBeats; beat += 1) {
+        this.scheduleClick(countInStart + beat * (60 / bpm), beat % beatsPerBar === 0)
+      }
+      await this.startQueuedTrack(nextIndex, startTime, 0)
+      if (availableBeats === 0) {
+        const state = this.schedulerState
+        if (state) state.nextBeatTime = startTime
+      }
+      return
+    }
+
+    await this.startQueuedTrack(
+      nextIndex,
+      this.context.currentTime + 0.02,
+      next.item.includeCountIn ? 1 : 0,
+    )
   }
 
   private scheduleClick(time: number, accent: boolean): void {
@@ -122,6 +320,8 @@ export class AudioEngine {
     envelope.connect(this.clickGain)
     oscillator.start(time)
     oscillator.stop(time + 0.05)
+    this.clickSources.add(oscillator)
+    oscillator.onended = () => this.clickSources.delete(oscillator)
   }
 
   private scheduleVoiceCue(buffer: AudioBuffer, time: number): void {
@@ -144,9 +344,13 @@ export class AudioEngine {
   async play(track: Track, countInBars = 0): Promise<void> {
     await this.ensureContext()
     await this.stop()
+    const generation = this.playbackGeneration
+    this.queue = []
+    this.queueIndex = -1
     this.activeTrack = track
 
     const buffer = await this.decodeTrack(track)
+    if (generation !== this.playbackGeneration) return
     if (!this.context || !this.vsGain) return
 
     const firstTempo = track.tempoMap
@@ -158,14 +362,17 @@ export class AudioEngine {
     const startTime = this.context.currentTime + 0.08
     this.playbackStartTime = startTime + countInDuration
     this.vsSource = this.context.createBufferSource()
-    this.vsSource.buffer = buffer
-    this.vsSource.connect(this.vsGain)
-    this.vsSource.onended = () => {
+    const source = this.vsSource
+    source.buffer = buffer
+    source.connect(this.vsGain)
+    source.onended = () => {
+      if (this.vsSource !== source) return
       this.isPlaying = false
       this.activeTrack = null
       this.vsSource = null
+      this.notifyState()
     }
-    this.vsSource.start(this.playbackStartTime)
+    source.start(this.playbackStartTime)
     this.isPlaying = true
 
     this.schedulerState = {
@@ -182,6 +389,7 @@ export class AudioEngine {
 
     this.scheduledSectionCues.clear()
     this.schedulerFrame = requestAnimationFrame(() => this.schedulerTick())
+    this.notifyState()
   }
 
   private scheduleCountIn(
@@ -198,7 +406,7 @@ export class AudioEngine {
 
   private getTempoAtBar(track: Track, bar: number): TempoMapItem | null {
     const matches = track.tempoMap
-      .filter((item) => item.startBar <= bar + 1)
+      .filter((item) => item.startBar <= bar)
       .sort((a, b) => b.startBar - a.startBar)
     return matches[0] ?? null
   }
@@ -221,6 +429,7 @@ export class AudioEngine {
   }
 
   private schedulerTick(): void {
+    this.schedulerFrame = 0
     if (!this.isPlaying || !this.context || !this.activeTrack || !this.schedulerState) return
 
     const state = this.schedulerState
@@ -263,6 +472,7 @@ export class AudioEngine {
   }
 
   async stop(): Promise<void> {
+    this.playbackGeneration += 1
     cancelAnimationFrame(this.schedulerFrame)
     this.schedulerFrame = 0
     this.isPlaying = false
@@ -286,8 +496,21 @@ export class AudioEngine {
       source.disconnect()
     }
     this.cueSources.clear()
+    for (const source of this.clickSources) {
+      try {
+        source.stop()
+      } catch {
+        // The oscillator may already have finished.
+      }
+      source.disconnect()
+    }
+    this.clickSources.clear()
     this.schedulerState = null
     this.activeTrack = null
+    this.queue = []
+    this.queueIndex = -1
+    this.pendingQueueIndex = null
+    this.notifyState()
   }
 
   getPlayingState(): boolean {

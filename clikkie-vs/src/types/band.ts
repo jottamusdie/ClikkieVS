@@ -22,6 +22,10 @@ export interface Section {
   name: string
   startBar: number
   barCount: number
+  endBar?: number
+  highlightColor?: string
+  voiceCueText?: string
+  lyricsOrNotes?: string
   cueText?: string
   cueBlob?: Blob
 }
@@ -31,9 +35,12 @@ export interface Track {
   name: string
   artist?: string
   audioBlob: Blob
+  durationSec?: number
   durationSeconds?: number
+  key?: string
   bpm: number
   beatsPerBar: number
+  timeSignature?: string
   tempoMap: TempoMapItem[]
   sections: Section[]
   voiceCues: VoiceCue[]
@@ -46,7 +53,10 @@ export interface SetlistItem {
   trackId: string
   order: number
   transition: TransitionType
+  pauseDurationSec?: number
   timerSeconds?: number
+  includeCountIn?: boolean
+  transitionNote?: string
 }
 
 export interface Setlist {
